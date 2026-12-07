@@ -58,7 +58,16 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        // `sources_off`: the files of the translator that hold no code a translation runs
+        // (the counters, the tests, the validator) are not part of the key, so a commit that
+        // only adds a timer does not throw away every translation kept so far.
+        let off: Vec<&str> = larp_shader::sources_off().to_vec();
+        for source in larp_shader::sources()
+            .iter()
+            .copied()
+            .filter(|s| !off.iter().any(|o| o.len() == s.len() && *o == *s))
+            .chain([include_str!("shader_cache.rs")])
+        {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }

@@ -45,6 +45,14 @@ pub enum ShaderError {
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
 /// translation is kept by what of them applies to its program instead
 /// ([`emit::rules_for`]).
+/// The files of this crate that hold no code a translation runs: the counters and their
+/// names (`lib.rs`), the tests, and the validator the tests reach. The shader cache leaves
+/// these out of the key it keeps a translation under, so a commit that only adds a timer or
+/// fixes a test does not make every kept translation unreachable.
+pub fn sources_off() -> &'static [&'static str] {
+    &[include_str!("lib.rs"), include_str!("emit/buffer_tests.rs"), include_str!("emit/validator.rs")]
+}
+
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
