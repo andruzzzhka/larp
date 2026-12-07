@@ -180,8 +180,21 @@ fn unique_slot(h: u64, b: Bool) -> u32 {
 /// Slots in a fresh `ite` cache ([`Bools::memo`]), kept small as most shaders never fill it:
 /// it grows 4x when an eighth full, up to `MEMO_MAX`.
 const MEMO_MIN: usize = 1 << 8;
-/// Cap on the lossy `ite` cache (16 bytes a slot, so 16 MiB at most).
-const MEMO_MAX: usize = 1 << 20;
+/// Cap on the lossy `ite` cache (16 bytes a slot, so 64 KiB at most).
+///
+/// The table is direct-mapped and lossy: a slot holds one `(f, g, h) -> ite` result, and the
+/// next result that hashes there replaces it, so capacity stops buying hits long before it stops
+/// costing misses. At `1 << 20` (16 MiB) the big programs kept it 94 % full (1,151 blocks,
+/// 640,102 nodes) and paid an L3 miss on nearly every one of the thousands of `ite` steps that a
+/// single `or` walks, to find a result it then threw away. What fits in L1/L2 is worth more.
+///
+/// The arrival join of `masks_in_order` (5,162,942 `edge` + `or` pairs over 1,000 compute
+/// programs) in seconds by cap: 1<<20 490.8, 1<<18 436.8, 1<<16 253.5, 1<<15 216.6, 1<<14 204.3,
+/// 1<<13 201.3, 1<<12 193.8, 1<<11 195.4, 1<<10 195.2, 1<<9 201.6, 1<<8 218.7. The floor runs
+/// from 1<<10 to 1<<12 within run-to-run noise and rises on either side below it, so `1 << 12` sits
+/// in the middle of the flat part rather than at its edge. Two victim slots per hash at 1<<20 came
+/// out worse (550.6 s): it is locality, not capacity, that decides.
+const MEMO_MAX: usize = 1 << 12;
 
 /// The slot of `ite(f, g, h)` in a [`Bools::memo`] of `len` slots.
 #[inline]
