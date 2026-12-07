@@ -96,8 +96,10 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
-    /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// Every value of a kind that has no DXIL form the attempt came across, each read as
+    /// data: redo with all of them missing at once, rather than one more attempt per one
+    /// (`Rework`). Never empty.
+    RetryBatch(Vec<(Value, Why)>),
     /// Branches a stripped form left out (by block) with a meeting of the group behind
     /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
     /// and those behind which lanes may not leave loops on their own ([`Lower::exit`]);
@@ -117,13 +119,14 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
-                    return Err(ShaderError::Unsupported {
-                        offset: 0,
-                        what: "a phi that does not settle",
-                    });
-                }
+            Err(Stop::RetryBatch(found)) => {
+                for (v, why) in found {
+                    if bad.insert(v, why).is_some() {
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "a phi that does not settle",
+                        });
+                    }                }
             }
             Err(Stop::Ask(sites, held, own)) => {
                 let before = ask.len() + together.len() + wavewise.len();
@@ -141,6 +144,8 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         }
     }
 }
+
+/// Counts one program's return to lowering, by what sent it back.
 
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
@@ -494,6 +499,9 @@ struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    /// Values read as data that have no DXIL form, as this attempt came across them:
+    /// each is stood in for by zero here and named to the next attempt ([`Stop::RetryBatch`]).
+    found: Vec<(Value, Why)>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -3091,9 +3099,19 @@ impl<'a> Lower<'a> {
             gone_own: None,
             span: None,
             live_guards: HashMap::new(),
+            found: Vec::new(),
             round16: &fixed.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
+        }
+    }
+
+    /// Names a value the next attempt must do without, unless it is doing without it
+    /// already: a join read as data whose own incoming value has no form is named once,
+    /// and the zero stood in for it now is what the next attempt gives it too.
+    fn rework(&mut self, v: Value, why: Why) {
+        if !self.bad.contains_key(&v) && !self.found.iter().any(|&(f, _)| f == v) {
+            self.found.push((v, why));
         }
     }
 
@@ -3796,6 +3814,9 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, LANE_MASK));
         }
         self.fill_phis()?;
+        if !self.found.is_empty() {
+            return Err(Stop::RetryBatch(std::mem::take(&mut self.found)));
+        }
         self.settle_left()?;
         // A join made after the joins were filled would go out with no edge, which the host's
         // converter faults on: the program is refused instead.
@@ -14947,8 +14968,14 @@ impl<'a> Lower<'a> {
         // edge taken for dead may be live.
         if marked.is_some_and(|n| n != self.read_phis.len()) {
             let live = self.live_edges();
-            if let Some(&(v, _, why)) = zeroed.iter().find(|z| live.contains(&(z.0, z.1))) {
-                return Err(Stop::Retry(v, why));
+            // Every one: one attempt can tell them all to the next.
+            let live_ones: Vec<(Value, Why)> = zeroed
+                .iter()
+                .filter(|z| live.contains(&(z.0, z.1)))
+                .map(|z| (z.0, z.2))
+                .collect();
+            for (v, why) in live_ones {
+                self.rework(v, why);
             }
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
@@ -15062,7 +15089,10 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                self.rework(phi.value, why);
+                                self.s.m.i32(0)
+                            }
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -15084,21 +15114,37 @@ impl<'a> Lower<'a> {
                             for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
                                 need(other);
                             }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
-                        }
-                        match self.scc_some(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            self.rework(phi.value, LANE_MASK);
+                            self.s.m.bool(false)
+                        } else {
+                            match self.scc_some(arg) {
+                                Ok(x) => x,
+                                Err(why) => {
+                                    self.rework(phi.value, why);
+                                    self.s.m.bool(false)
+                                }
+                            }
                         }
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        self.rework(phi.value, "an SCC joined with SGPR values");
+                        self.s.m.i32(0)
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        self.rework(phi.value, why);
+                        if bit {
+                            self.s.m.bool(false)
+                        } else {
+                            self.s.m.i32(0)
+                        }
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        self.rework(phi.value, "a join of mismatched values");
+                        if bit {
+                            self.s.m.bool(false)
+                        } else {
+                            self.s.m.i32(0)
+                        }
                     }
                     (val, _) => {
                         zeroed.push((
